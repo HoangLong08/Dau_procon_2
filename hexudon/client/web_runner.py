@@ -50,6 +50,80 @@ def run_paths(args, ref: GameRef, tok: TeamToken) -> Tuple[str, str]:
     return base + ".jsonl", base + "-summary.json"
 
 
+class LogFile:
+    """Chép mọi dòng log của bot ra file `.log` cạnh replay, kèm giờ tới mili giây.
+
+    30/11/2026: stdout của bot không được lưu nên không tra được cảnh báo (client khác, lệch
+    dự đoán) hay vì sao một ngày POST chậm 3–4 s. Lỗi ghi file không bao giờ làm hỏng trận."""
+
+    def __init__(self, path: str, inner: Log):
+        self.inner = inner
+        self.handle = None
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            self.handle = open(path, "a", encoding="utf-8")
+        except OSError:
+            self.handle = None
+
+    def __call__(self, msg: str) -> None:
+        self.inner(msg)
+        if self.handle is None:
+            return
+        now = time.time()
+        stamp = time.strftime("%H:%M:%S", time.localtime(now)) + f".{int(now * 1000) % 1000:03d}"
+        try:
+            self.handle.write(f"[{stamp}] {msg}\n")
+            self.handle.flush()
+        except (OSError, ValueError):
+            pass
+
+    def close(self) -> None:
+        if self.handle is not None:
+            try:
+                self.handle.close()
+            except OSError:
+                pass
+            self.handle = None
+
+
+def git_commit(root: Optional[str] = None) -> Optional[str]:
+    """Commit đang chạy, đọc thẳng từ .git (không cần lệnh git); không đọc được thì None."""
+    git = os.path.join(root or PROJECT_ROOT, ".git")
+    try:
+        with open(os.path.join(git, "HEAD"), encoding="utf-8") as fh:
+            head = fh.read().strip()
+        if not head.startswith("ref: "):
+            return head[:12] or None
+        ref = head[5:]
+        path = os.path.join(git, *ref.split("/"))
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as fh:
+                return fh.read().strip()[:12] or None
+        with open(os.path.join(git, "packed-refs"), encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) == 2 and parts[1] == ref:
+                    return parts[0][:12]
+    except OSError:
+        return None
+    return None
+
+
+def run_header(weights) -> dict:
+    """Dòng đầu file replay: commit, dòng lệnh, các núm khác mặc định, có bộ giải Rust không."""
+    import dataclasses
+    from ..planner import rust_tours
+    from ..planner.solution import Weights
+    changed = {}
+    if weights is not None:
+        base = Weights()
+        changed = {f.name: getattr(weights, f.name) for f in dataclasses.fields(Weights)
+                   if getattr(weights, f.name) != getattr(base, f.name)}
+    return {"header": {"commit": git_commit(), "argv": sys.argv[1:], "pid": os.getpid(),
+                       "python": sys.version.split()[0], "weights_changed": changed,
+                       "rust_binary": rust_tours.available(), "started_at": time.time()}}
+
+
 def pick_one(api: WebApi, refs: List[GameRef], team_id) -> GameRef:
     """--match không kèm --question: chỉ chơi khi trận còn đúng một câu contest chưa xong."""
     if len(refs) == 1:
@@ -94,7 +168,11 @@ def play_one(args, tok: TeamToken, log: Log) -> int:
     if args.live:
         banner(tok, ref, log)
     replay_path, summary_path = run_paths(args, ref, tok)
+    log_file = LogFile(replay_path[:-len(".jsonl")] + ".log", log)
+    log = log_file
     replay = ReplayWriter(replay_path)
+    weights = match_weights(getattr(args, "rust_seconds", 0.0))
+    replay(run_header(weights))
     events_path = getattr(args, "events", None)
     writer = None
     emit = None
@@ -112,7 +190,7 @@ def play_one(args, tok: TeamToken, log: Log) -> int:
                                seed=args.seed, log=log, replay=replay, emit=emit,
                                search_jobs=getattr(args, "search_jobs", 1),
                                pipeline=getattr(args, "pipeline", True),
-                               weights=match_weights(getattr(args, "rust_seconds", 0.0)))
+                               weights=weights)
         try:
             session.run()
         except KeyboardInterrupt:
@@ -136,6 +214,7 @@ def play_one(args, tok: TeamToken, log: Log) -> int:
             f"hạng {score['rank']}/{score['teams']} — tổng kết ở {summary_path}")
     else:
         log(f"xong {ref.label()}; server chưa trả điểm — tổng kết ở {summary_path}")
+    log_file.close()
     return 0
 
 

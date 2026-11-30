@@ -10,6 +10,13 @@ Mỗi kiểu dựng theo một nguồn thật (xem de-xuat-chien-thuat/phan-tich
     servings_alns  ALNS của ta nhưng gần như chỉ tối đa số phần (lỗi kiểu Naprock-18)
     all_patrol     ALNS của ta, toàn xe tuần tra (taiki288 khi dư xăng)
 
+Trận nhiều đội (01/12/2026, chung kết VN khoảng 30 đội):
+
+    chan_muc_tieu  phá có chủ đích: xe tiếp đỗ lên ô đường đội mục tiêu hay đi (động, mỗi sáng)
+    bam_duoi       bắt chước: đi tới chỗ đội mục tiêu dừng tối qua, lặp hành lang của nó
+    bo_cuoc        sự cố giữa trận: từ ngày n/3 không gửi bài, xe đứng yên chỗ đang đứng
+    ne_tac         né tắc theo bầy: coi đường đông như tắc khi tìm lộ trình
+
 Các bot tham lam lập kế hoạch bằng một vòng mô phỏng từng bước chép đúng thứ tự
 pha của simulator.run_day, rồi tự kiểm bằng run_day(strict_fuel=True); bài sai
 (không nên xảy ra) được thay bằng idle_plan và đếm vào `fallbacks`.
@@ -21,7 +28,7 @@ from .. import rules
 from ..model import AgentState, DayState, MatchConfig
 from ..pathing import INF, DayGraph, dijkstra
 from ..planner.solution import Weights
-from ..simulator import compact_plan, idle_plan, run_day
+from ..simulator import compact_plan, idle_plan, run_day, wait_plan
 from .bots import Bot, SearchBot
 
 MOVE = "move"
@@ -202,7 +209,8 @@ class ScriptedBot(Bot):
                   for i, a in enumerate(state.agents)]
         status = dict(state.road_status)
         stocks = [s.stocks for s in cfg.spots]
-        self.paths = _Paths(cfg, status)
+        # lộ trình theo routing_status (bot né tắc thổi phồng đường đông); mô phỏng theo đường thật
+        self.paths = _Paths(cfg, self.routing_status(status))
         self.day = state.day
         self.targets: Dict[int, int] = {}       # xe tuần tra -> spot đang nhắm
         self.routes: Dict[int, List[int]] = {}  # xe -> các ô còn phải đi
@@ -220,6 +228,10 @@ class ScriptedBot(Bot):
 
     def start_day(self, agents: Sequence[AgentState]) -> None:
         pass
+
+    def routing_status(self, status: Dict[int, int]) -> Dict[int, int]:
+        """Tình trạng đường dùng để TÌM lộ trình (mặc định: đúng tình trạng thật)."""
+        return status
 
     def decide(self, sim: _Sim, i: int) -> Tuple[str, int]:
         if sim.kind[i] == rules.PATROL:
@@ -490,6 +502,141 @@ class RoadBlockBot(ScriptedBot):
         return (MOVE, path[0])
 
 
+# ---------------------------------------------------------------- trận nhiều đội (01/12/2026)
+#
+# Các bot dưới đây nhắm vào "đội mục tiêu" = đội đầu tiên trong state.others. Trong giải đấu
+# (thi_nghiem_ai/giai_dau_doi_thu.py) đội 0 luôn là ta, nên với mọi đội khác others[0] là ta: như
+# một đội thật nhắm vào đội dẫn đầu mà nó thấy qua vị trí đầu ngày của mọi đội (Q&A A12/A39).
+
+
+def _target_positions(state: DayState) -> Optional[List[int]]:
+    if not state.others or not state.others[0]:
+        return None
+    return [a.pos for a in state.others[0]]
+
+
+class TargetedBlockBot(ScriptedBot):
+    """Phá có chủ đích (chan_muc_tieu): mọi xe trừ một là xe tiếp (đi không tốn xăng); mỗi sáng
+    các xe tiếp đỗ cả ngày lên những ô đường đội mục tiêu đi qua nhiều nhất trong 2 ngày trước.
+
+    Lộ trình của mục tiêu không thấy được, chỉ thấy vị trí đầu ngày: đoán bằng đường ngắn nhất
+    (đường thông) giữa hai vị trí sáng liên tiếp của từng xe, cộng ô đường xe đang đứng. Chưa có
+    lịch sử thì đỗ ở nút cổ chai như road_block. Một xe đỗ cả ngày trên một ô đường cho lưu lượng
+    steps × 2 / số đội: 238 × 2 / 30 ≈ 16, vượt ngưỡng tắc 2–10. Đề cấm cản trở đội khác (có thể
+    bị loại); bot này chỉ để thử phòng thủ."""
+
+    name = "chan_muc_tieu"
+    target_mode = "chain"
+
+    def __init__(self, config: MatchConfig, seed: int = 0):
+        super().__init__(config, seed)
+        self.seen: List[List[int]] = []          # vị trí đầu ngày của mục tiêu
+        self.parking: Dict[int, int] = {}
+        self._clear: Optional[_Paths] = None
+
+    def n_cars(self) -> int:
+        return self.config.n_agents - 1
+
+    def plan(self, state: DayState) -> List[List[int]]:
+        pos = _target_positions(state)
+        if pos is not None:
+            self.seen.append(pos)
+        self._choose_parking()
+        return super().plan(state)
+
+    def _choose_parking(self) -> None:
+        cfg = self.config
+        cars = [i for i, k in enumerate(self.kinds) if k != rules.PATROL]
+        if self._clear is None:
+            self._clear = _Paths(cfg, {})
+        count: Dict[int, int] = {}
+        for a, b in zip(self.seen[-3:-1], self.seen[-2:]):
+            for src, dst in zip(a, b):
+                for c in [src] + self._clear.path(src, dst):
+                    if cfg.cells[c] == rules.ROAD:
+                        count[c] = count.get(c, 0) + 1
+        for c in (self.seen[-1] if self.seen else []):
+            if cfg.cells[c] == rules.ROAD:
+                count[c] = count.get(c, 0) + 2
+        ranked = sorted(count, key=lambda c: (-count[c], c))
+        if len(ranked) < len(cars):
+            ranked += [c for c in _choke_roads(cfg, len(cars)) if c not in count]
+        self.parking = dict(zip(cars, ranked))
+
+    def decide_car(self, sim: _Sim, i: int) -> Tuple[str, int]:
+        goal = self.parking.get(i)
+        if goal is None or sim.pos[i] == goal:
+            return (WAIT, sim.steps - sim.t)
+        path = self.paths.path(sim.pos[i], goal)
+        if not path or not sim.can_move(i, path[0]):
+            return (WAIT, sim.steps - sim.t)
+        return (MOVE, path[0])
+
+
+class FollowerBot(ScriptedBot):
+    """Bắt chước đội mục tiêu (bam_duoi): mỗi sáng xe số i đi tới vị trí đầu ngày của xe số i của
+    mục tiêu (tức chỗ mục tiêu dừng tối qua) rồi đứng đó; xe tuần tra nhặt spot dọc đường. Lặp lại
+    hành lang và chỗ đỗ của mục tiêu với độ trễ một ngày, nên cộng lưu lượng đúng vào đường mục
+    tiêu hay đi. Cùng vai trò với mục tiêu nếu thấy được (xe tiếp đứng yên không tốn xăng)."""
+
+    name = "bam_duoi"
+    target_mode = "chain"
+
+    def n_cars(self) -> int:
+        return 1
+
+    def plan(self, state: DayState) -> List[List[int]]:
+        self._goals = _target_positions(state) or []
+        return super().plan(state)
+
+    def start_day(self, agents) -> None:
+        for i, _ in enumerate(agents):
+            if i < len(self._goals):
+                self.routes[i] = self.paths.path(agents[i].pos, self._goals[i])
+
+    def decide_patrol(self, sim: _Sim, i: int) -> Tuple[str, int]:
+        step = self.follow(sim, i)
+        if step is not None:
+            return step
+        if i < len(self._goals) and sim.pos[i] == self._goals[i]:
+            return (WAIT, sim.steps - sim.t)
+        return super().decide_patrol(sim, i)
+
+    def decide_car(self, sim: _Sim, i: int) -> Tuple[str, int]:
+        step = self.follow(sim, i)
+        return step if step is not None else (WAIT, sim.steps - sim.t)
+
+
+class QuitBot(ChainGreedyBot):
+    """Đội gặp sự cố giữa trận (bo_cuoc): chơi như chain_greedy tới ngày `quit_day`, rồi không
+    gửi bài nữa: mọi xe đứng yên cả ngày ngay chỗ đang đứng (Q&A A55). Xe đứng trên ô đường làm
+    ô đó đông hoặc tắc: mock test 30/11, xe tiếp của một đội đứng yên sau sự cố làm ô 88 "đông"
+    dù server chia cho 60 đội."""
+
+    name = "bo_cuoc"
+
+    def __init__(self, config: MatchConfig, seed: int = 0):
+        super().__init__(config, seed)
+        self.quit_day = max(1, config.n_days // 3)
+
+    def plan(self, state: DayState) -> List[List[int]]:
+        if state.day >= self.quit_day:
+            self.last_response_seconds = 0.0
+            return wait_plan(self.config.n_agents, state.steps or self.config.steps_of_day(state.day))
+        return super().plan(state)
+
+
+class AvoidJamBot(ChainGreedyBot):
+    """Né tắc theo bầy (ne_tac): tìm lộ trình như thể ô đường "đông" đã "tắc", tức né hẳn mọi
+    đường không thông. Nhiều đội cùng né thì đường vòng thành đông, đường cũ hai ngày sau lại
+    thông: giao thông dao động theo chu kỳ (cases 8.12)."""
+
+    name = "ne_tac"
+
+    def routing_status(self, status: Dict[int, int]) -> Dict[int, int]:
+        return {c: (rules.JAMMED if v != rules.SMOOTH else v) for c, v in status.items()}
+
+
 class ServingsAlnsBot(SearchBot):
     """ALNS của ta với B rất nhỏ: điểm gần như chỉ là số phần (lỗi thiếu chuỗi của Naprock-18)."""
 
@@ -520,6 +667,10 @@ OPPONENT_TYPES = {
     "road_block": RoadBlockBot,
     "servings_alns": ServingsAlnsBot,
     "all_patrol": AllPatrolBot,
+    "chan_muc_tieu": TargetedBlockBot,
+    "bam_duoi": FollowerBot,
+    "bo_cuoc": QuitBot,
+    "ne_tac": AvoidJamBot,
 }
 
 from .bots import BOT_TYPES  # noqa: E402

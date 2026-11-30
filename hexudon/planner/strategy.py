@@ -615,6 +615,11 @@ class MatchStrategist:
 
     def record(self, state: DayState, decoded: Decoded, status: Dict[int, int]) -> None:
         """Ghi nhớ kết quả của bài đã gửi để dùng cho ngày sau."""
+        # ảnh chụp cho undo_record: ngày POST mất phản hồi, đoán sai bài server áp dụng thì sáng
+        # hôm sau ghi lại (session._settle_unsure)
+        self._undo = (set(self.visited_brands), self.daily_types_total, self.servings_total,
+                      len(self.history), self.status_yesterday, self.forecast_next,
+                      self.others_yesterday, self.own_stay_yesterday, self.predicted_state)
         result = decoded.result
         new_brands = result.brands - self.visited_brands   # phải tính TRƯỚC khi gộp
         self.visited_brands |= result.brands
@@ -654,6 +659,19 @@ class MatchStrategist:
             AgentState(self.kinds[i], result.end_pos[i], result.end_fuel[i])
             for i in range(self.config.n_agents)
         ]
+
+    def undo_record(self) -> bool:
+        """Bỏ lần record() gần nhất (chỉ một lần); False nếu không có gì để bỏ. Vết của bộ hiệu
+        chỉnh dự báo (calibrator.evening) ghi đè theo ngày nên lần ghi lại sẽ thay nó."""
+        undo = getattr(self, "_undo", None)
+        if undo is None:
+            return False
+        (self.visited_brands, self.daily_types_total, self.servings_total, n_history,
+         self.status_yesterday, self.forecast_next, self.others_yesterday, self.own_stay_yesterday,
+         self.predicted_state) = undo
+        del self.history[n_history:]
+        self._undo = None
+        return True
 
     def record_applied(self, state: DayState, plan: Optional[List[List[int]]], steps: int,
                        known: Sequence[Optional[Decoded]] = ()) -> Decoded:

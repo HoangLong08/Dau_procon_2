@@ -96,6 +96,12 @@ class MatchSession:
         self.pipeline_off = False
         #: số ngày liền bài lập sẵn không dùng được (xe hoặc đường khác dự đoán)
         self._misses = 0
+        #: mốc time.time() ngày kế tiếp mở (= hạn ngày vừa chơi): POST thẳng bài lập sẵn khi /state
+        #: không trả lời (WebTransport._blind_submit)
+        self._next_opens: Optional[float] = None
+        #: ngày có POST mất phản hồi không xác nhận được: (trạng thái đầu ngày, bài đoán là server
+        #: áp dụng, bài kia, số bước); sáng hôm sau đối chiếu với vị trí, xăng thật (_settle_unsure)
+        self._unsure: Optional[tuple] = None
         #: R7: số seed ALNS mỗi ngày; None = auto (strategy.resolve_search_jobs)
         self.search_jobs = search_jobs
         self.search_seconds = search_seconds
@@ -149,16 +155,23 @@ class MatchSession:
             self.emit("roles_chosen", {"kinds": list(kinds)})
 
         pre = self._preplan_day0()   # (trạng thái dự đoán, bài lập sẵn) của ngày kế tiếp
+        self._next_opens = self._day0_opens
         while True:
             try:
                 if pre is not None and getattr(self.transport, "supports_fast_state", False):
                     # có bài lập sẵn: hỏi dày quanh giờ mở và dựng trạng thái từ /state (bỏ GET /day)
-                    state = self.transport.wait_day_state(kinds, fast=True)
+                    if getattr(self.transport, "supports_blind_submit", False) and self._next_opens:
+                        # /state không trả lời quá giờ mở thì POST thẳng bài lập sẵn (30/11)
+                        state = self.transport.wait_day_state(
+                            kinds, fast=True, early=(pre[0].day, pre[1].plan, self._next_opens))
+                    else:
+                        state = self.transport.wait_day_state(kinds, fast=True)
                 else:
                     state = self.transport.wait_day_state(kinds)
             except MatchEnded as end:
                 self.log(f"trận kết thúc: {end.args[0] if end.args else ''}")
                 break
+            unsure = self._settle_unsure(state)
             use = pre if pre is not None and pre[0].day == state.day else None
             pre = None
             matched = False
@@ -172,12 +185,14 @@ class MatchSession:
                     foreign = agents_off and (state.day - 1) in getattr(self.transport, "foreign_submits", {})
                     if foreign:
                         reason = "bài server áp dụng hôm qua không phải của bot này: có client khác nộp bài"
+                    elif unsure:
+                        reason = "hôm qua POST mất phản hồi, đoán sai bài server áp dụng"
                     self.log(f"{self.day_label(state.day)}: bài lập sẵn không dùng được ({reason})")
                     # một ngày lệch (client khác nộp đè, tắc đường bất chợt): hôm nay lập trực tiếp với
                     # một phần ngân sách, phần còn lại lập trước ngày mai từ trạng thái THẬT. Lệch
                     # MISS_LIMIT ngày liền thì dự đoán không theo kịp server: tắt cho cả trận. Bài bị
-                    # client khác đè không nói gì về dự đoán nên không tính
-                    if not foreign:
+                    # client khác đè, hay POST mất phản hồi, không nói gì về dự đoán nên không tính
+                    if not foreign and not unsure:
                         self._misses += 1
                     if self._misses >= MISS_LIMIT:
                         self.pipeline_off = True
@@ -191,6 +206,7 @@ class MatchSession:
             except Exception as exc:
                 # mất một ngày còn hơn mất cả trận: ngày sau vẫn phải được chơi
                 self.log(f"{self.day_label(state.day)}: lỗi không lường trước {exc!r}; bỏ qua ngày này")
+            self._next_opens = state.ends_at
             if pipe and not self.pipeline_off:
                 pre = self._preplan(state)
 
@@ -385,8 +401,13 @@ class MatchSession:
         hard_deadline = None
         if state.ends_at is not None:
             hard_deadline = started + max(0.0, state.ends_at - time.time())
-        sent = {"count": 0, "ok": False}
-        accepted = {"plan": None}
+        #: bài đã POST thẳng lúc mở ngày (WebTransport._blind_submit) và server nhận: nó là bài
+        #: server đang giữ cho tới khi có bài mới được nhận
+        blind = getattr(self.transport, "blind_sent", {}).get(state.day)
+        sent = {"count": int(blind is not None), "ok": blind is not None}
+        accepted = {"plan": blind}
+        #: bài POST sau cùng mà mất phản hồi (có thể đã tới server); bài sau được nhận thì xoá
+        maybe = {"plan": None}
         if self.emit is not None:
             from ..viz.shapes import agents_payload, status_payload
             self.emit("day_start", {"day": state.day, "steps": steps,
@@ -404,12 +425,18 @@ class MatchSession:
             sent["ok"] = sent["ok"] or ack.ok
             if ack.ok:
                 accepted["plan"] = plan
+                maybe["plan"] = None
+            elif getattr(ack, "unknown", False):
+                maybe["plan"] = plan
             if self.emit is not None:
                 self.emit("submit", {"day": state.day, "n": sent["count"], "ok": ack.ok,
                                      "reason": ack.reason,
                                      "elapsed": round(time.monotonic() - started, 3)})
-            self.replay({"day": state.day, "plan": plan, "ok": ack.ok, "reason": ack.reason})
-            if not ack.ok:
+            self.replay({"day": state.day, "plan": plan, "ok": ack.ok, "reason": ack.reason,
+                         "unknown": bool(getattr(ack, "unknown", False))})
+            if not ack.ok and getattr(ack, "unknown", False):
+                self.log(f"{self.day_label(state.day)}: POST mất phản hồi ({ack.reason}); bài có thể đã tới server")
+            elif not ack.ok:
                 self.log(f"{self.day_label(state.day)}: bài bị từ chối ({ack.reason})")
                 self.maybe_fix_day_indexing(ack, state)
             return ack.ok
@@ -422,6 +449,16 @@ class MatchSession:
             if self._usable(preplanned, state):
                 # đúng như dự đoán: bài lập sẵn chính là bài lập lúc này với cùng ngân sách
                 self.strategist.observe(state, steps)
+                blind = getattr(self.transport, "blind_sent", {}).get(state.day)
+                if blind is not None and blind == [list(seq) for seq in ready.plan]:
+                    # đã POST thẳng lúc mở ngày (không chờ /state) và server nhận: gửi lại chỉ làm
+                    # muộn mốc nộp cuối (tiêu chí 4)
+                    accepted["plan"] = ready.plan
+                    applied = self._remember(state, accepted["plan"], ready) or ready
+                    self._emit_day_result(state, accepted["plan"])
+                    self.log(f"{self.day_label(state.day)}: bài lập sẵn đã POST thẳng lúc mở ngày và đúng "
+                             f"trạng thái thật; không gửi lại")
+                    return applied
                 if submit(ready.plan):
                     applied = self._remember(state, accepted["plan"], ready) or ready
                     self._emit_day_result(state, accepted["plan"])
@@ -442,12 +479,17 @@ class MatchSession:
         except Exception as exc:
             # planner hỏng thì ngày này chơi bài dự phòng, nhưng trận vẫn tiếp
             self.log(f"{self.day_label(state.day)}: planner lỗi {exc!r}")
-            if not sent["ok"]:
+            if not sent["ok"] and maybe["plan"] is None:
                 self._send_fallback(state, submit)
+            self._settle_day(state, accepted, maybe, submit)
             self._remember(state, accepted["plan"], decoded)
             self._emit_day_result(state, accepted["plan"])
             return None
 
+        if maybe["plan"] is not None:
+            # POST sau cùng mất phản hồi: hỏi server đã nhận chưa (hoặc gửi lại) trước khi tính tiếp
+            self._settle_day(state, accepted, maybe, submit)
+            sent["ok"] = sent["ok"] or accepted["plan"] is not None
         if sent["count"] == 0 or not sent["ok"]:
             self.log(f"{self.day_label(state.day)}: chưa có bài nào được nhận, gửi bài dự phòng")
             self._send_fallback(state, submit)
@@ -482,6 +524,70 @@ class MatchSession:
         fallback = wait_plan(self.config.n_agents, self.steps_for(state))
         if fallback != plan:
             submit(fallback)
+
+    def _settle_day(self, state: DayState, accepted: dict, maybe: dict,
+                    submit: Callable[[List[List[int]]], bool]) -> None:
+        """POST sau cùng của ngày mất phản hồi (`maybe`): server đã nhận chưa?
+
+        - /state cùng ngày báo submit_count lớn hơn số bài đã xác nhận: đã nhận;
+        - bằng: chưa nhận, gửi lại một lần;
+        - không biết (ngày đã qua, /state không trả lời): đoán là đã nhận — mock test 30/11 các
+          POST timeout vẫn tới server — và sáng mai đối chiếu với vị trí, xăng thật (_settle_unsure).
+        """
+        plan = maybe["plan"]
+        if plan is None:
+            return
+        maybe["plan"] = None
+        confirm = getattr(self.transport, "confirm_submission", None)
+        landed = confirm(state.day) if confirm is not None else None
+        if landed:
+            mark = getattr(self.transport, "mark_landed", None)
+            if mark is not None:
+                mark(state.day, plan)
+            accepted["plan"] = plan
+            self.log(f"{self.day_label(state.day)}: POST mất phản hồi nhưng đã tới server (submit_count)")
+            return
+        if landed is False:
+            self.log(f"{self.day_label(state.day)}: POST mất phản hồi và chưa tới server; gửi lại")
+            if submit(plan) or maybe["plan"] is None:
+                return              # được nhận, hoặc bị từ chối hẳn / quá hạn: giữ bài đã nhận trước
+            maybe["plan"] = None
+        alt = accepted["plan"]
+        accepted["plan"] = plan
+        self._unsure = (state, plan, alt, self.steps_for(state))
+        self.log(f"{self.day_label(state.day)}: không xác nhận được POST mất phản hồi; tạm coi là "
+                 f"server đã nhận, sáng mai đối chiếu vị trí, xăng thật")
+
+    def _settle_unsure(self, state: DayState) -> bool:
+        """Sáng sau một ngày đoán "đã nhận" (_settle_day): vị trí, xăng thật cho biết server áp
+        dụng bài nào. Đoán sai thì ghi lại bộ nhớ ngày hôm qua bằng bài kia (chuỗi đã thu, D theo
+        ngày, dự báo đường). True nếu hôm qua là ngày như thế."""
+        if self._unsure is None or self.strategist is None or self.config is None:
+            return False
+        prev, assumed, alt, steps = self._unsure
+        self._unsure = None
+        if state.day != prev.day + 1:
+            return True
+        stocks = [s.stocks for s in self.config.spots]
+
+        def explains(plan) -> bool:
+            plan = plan if plan is not None else wait_plan(len(prev.agents), steps)
+            res = run_day(self.config, steps, prev.agents, plan, stocks, dict(prev.road_status))
+            if not res.ok or len(state.agents) != len(res.end_pos):
+                return False
+            return all(pos == a.pos and (a.kind != rules.PATROL or a.fuel is None or fuel == a.fuel)
+                       for pos, fuel, a in zip(res.end_pos, res.end_fuel, state.agents))
+
+        if explains(assumed):
+            self.log(f"{self.day_label(prev.day)}: đúng là server đã nhận bài mất phản hồi")
+        elif explains(alt):
+            if self.strategist.undo_record():
+                self.strategist.record_applied(prev, alt, steps)
+            self.log(f"{self.day_label(prev.day)}: bài mất phản hồi KHÔNG tới server; ghi lại bộ nhớ "
+                     f"ngày theo bài trước đó")
+        else:
+            self.log(f"{self.day_label(prev.day)}: vị trí, xăng thật không khớp bài nào đã gửi")
+        return True
 
     def _remember(self, state: DayState, plan: Optional[List[List[int]]],
                   decoded: Optional[Decoded]) -> Optional[Decoded]:

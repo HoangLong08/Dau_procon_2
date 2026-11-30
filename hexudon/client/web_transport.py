@@ -14,8 +14,10 @@ nộp là chốt ngày, nên chỉ gửi đúng một lần mỗi ngày.
 
 import json
 import os
+import queue
+import threading
 import time
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .. import rules
 from ..model import Ack, AgentState, DayState, MatchConfig, ProtocolError
@@ -41,6 +43,27 @@ RETRY_SECONDS = 0.3
 SELECTION_SEND_RESERVE = 6.0
 #: sau trận không còn hạn nào: /result và /replay được chờ lâu hơn hạn mỗi cuộc gọi
 POST_MATCH_TIMEOUT = 30.0
+#: server quá tải (mock test 30/11/2026: /state timeout suốt 105 s của cửa sổ chọn xe, nên lỡ chọn
+#: xe; mất trọn một ngày). /state lỗi liền HEDGE_AFTER lần thì "hỏi chồng": cứ HEDGE_GAP giây gửi
+#: thêm một yêu cầu, mỗi yêu cầu chờ tới HEDGE_TIMEOUT, tối đa HEDGE_MAX yêu cầu cùng lúc, lấy câu
+#: trả lời đầu tiên. Server chậm hơn hạn một lần gọi (5 s) vẫn trả lời được
+HEDGE_AFTER = 2
+HEDGE_GAP = 1.5
+HEDGE_TIMEOUT = 15.0
+HEDGE_MAX = 4
+#: /state lỗi ngần này lần liền lúc chờ cửa sổ chọn xe thì hỏi thẳng /config: có bản đồ thì chọn
+#: xe theo startsAt của config, không chờ /state
+BLIND_CONFIG_AFTER = 2
+#: có bài lập sẵn: quá giờ mở ngày dự kiến ngần này giây thì POST thẳng bài đó, KHÔNG chờ /state.
+#: 30/11 (1addebd7) lúc mở ngày /state mất 3–5 s (mọi đội cùng hỏi), bot POST ở +4 đến +5 s. Server
+#: chỉ nhận bài của đúng ngày đang mở, nên gửi sớm chỉ bị từ chối rồi thử lại: trong
+#: BLIND_FAST_WINDOW giây đầu cứ BLIND_RETRY_FAST giây một lần, sau đó BLIND_RETRY giây; tối đa
+#: BLIND_MAX_TRIES lần mỗi ngày (đề: nộp quá nhiều có thể bị coi là phá)
+BLIND_AFTER = 0.2
+BLIND_RETRY_FAST = 0.3
+BLIND_FAST_WINDOW = 4.0
+BLIND_RETRY = 2.0
+BLIND_MAX_TRIES = 12
 
 
 def score_of(result: Optional[dict], team_id: Optional[int]) -> Optional[dict]:
@@ -134,6 +157,14 @@ class WebTransport(Transport):
         self.result: Optional[dict] = None
         self._bare: set = set()          # endpoint practice đã phải lùi về ID trần
         self._sent_at = 0.0              # mốc ngay trước lời gọi gần nhất
+        #: số lần /state lỗi liền (HEDGE_AFTER)
+        self._state_fails = 0
+        #: ngày -> bài đã POST thẳng khi /state không trả lời (server đã nhận)
+        self.blind_sent: Dict[int, List[List[int]]] = {}
+        self._blind_next: Dict[int, float] = {}
+        self._blind_tries: Dict[int, int] = {}
+        #: ngày -> số lần POST mất phản hồi (có thể đã tới server)
+        self.unknown_posts: Dict[int, int] = {}
 
     # ---- tầng gọi ----
 
@@ -180,16 +211,64 @@ class WebTransport(Transport):
                 continue
             return resp
 
+    def _hedged(self, endpoint: str, fn: Callable[[str], Response]) -> Tuple[Response, float]:
+        """Hỏi chồng (server quá tải): cứ HEDGE_GAP giây gửi thêm một yêu cầu (tối đa HEDGE_MAX),
+        trả câu trả lời dứt khoát đầu tiên (không phải lỗi mạng/5xx) cùng mốc trước yêu cầu ĐẦU
+        TIÊN: hạn tính từ mốc đó chỉ có thể sớm hơn thật. Các yêu cầu còn treo bị bỏ rơi."""
+        results: "queue.Queue" = queue.Queue()
+        first_sent = self.clock()
+
+        def worker() -> None:
+            try:
+                results.put(self._call(endpoint, fn))
+            except Exception as exc:          # MatchEnded (Cloudflare, token) phải tới người gọi
+                results.put(exc)
+
+        launched, done = 0, 0
+        last = Response(0)
+        next_at = time.monotonic()
+        while True:
+            if launched < HEDGE_MAX and time.monotonic() >= next_at:
+                threading.Thread(target=worker, daemon=True).start()
+                launched += 1
+                next_at = time.monotonic() + HEDGE_GAP
+            wait = max(0.01, next_at - time.monotonic()) if launched < HEDGE_MAX else HEDGE_TIMEOUT + 1.0
+            try:
+                item = results.get(timeout=wait)
+            except queue.Empty:
+                if launched >= HEDGE_MAX:
+                    return last, first_sent
+                continue
+            done += 1
+            if isinstance(item, Exception):
+                raise item
+            last = item
+            if item.status != 0 and item.status < 500:
+                return item, first_sent
+            if done >= launched and launched >= HEDGE_MAX:
+                return last, first_sent
+
     def _status(self) -> Optional[GameStatus]:
-        resp = self._call("state", self.api.state)
+        if self._state_fails >= HEDGE_AFTER:
+            resp, sent_at = self._hedged("state", lambda gid: self.api.state(gid, timeout=HEDGE_TIMEOUT))
+        else:
+            resp = self._call("state", self.api.state)
+            sent_at = self._sent_at
         if resp.status == 200 and isinstance(resp.payload, dict):
+            if self._state_fails >= HEDGE_AFTER:
+                self.log(f"/state trả lời lại sau {self._state_fails} lần lỗi")
+            self._state_fails = 0
             st = GameStatus.from_json(resp.payload, self.team_id)
             # mốc TRƯỚC khi gọi: hạn tính ra chỉ có thể sớm hơn thật, không bao giờ muộn hơn
-            st.read_at = self._sent_at
+            st.read_at = sent_at
             self._check_foreign(st)
             return st
         if resp.status == 404:
             raise MatchEnded(f"không có câu {self.ref.game_id} (HTTP 404: {error_detail(resp.payload)})")
+        self._state_fails += 1
+        if self._state_fails == HEDGE_AFTER:
+            self.log(f"/state lỗi {HEDGE_AFTER} lần liền: chuyển sang hỏi chồng "
+                     f"(mỗi {HEDGE_GAP:.1f}s một yêu cầu, chờ tới {HEDGE_TIMEOUT:.0f}s)")
         self.log(f"/state lỗi (HTTP {resp.status}): {error_detail(resp.payload)}")
         return None
 
@@ -252,6 +331,9 @@ class WebTransport(Transport):
             st = self._status()
             if st is None:
                 self._check_silence(last_good)
+                config = self._blind_setup()
+                if config is not None:
+                    return config
                 self.sleep(min(2.0, max(self.poll_seconds, 0.25)))
                 continue
             last_good = self.clock()
@@ -277,8 +359,34 @@ class WebTransport(Transport):
                      f"{config.n_days} ngày, {len(config.spots)} spot — {self.ref.label()}")
             return config
 
-    def _fetch_config(self) -> Optional[MatchConfig]:
-        resp = self._call("config", self.api.config)
+    def _blind_setup(self) -> Optional[MatchConfig]:
+        """/state không trả lời lúc chờ cửa sổ chọn xe (mock test 30/11/2026, 087d9b9a: 105 s, lỡ
+        chọn xe nên cả trận toàn xe tuần tra): hỏi thẳng /config. Bản đồ đã công bố thì cửa sổ đã
+        mở; nó còn mở tới startsAt (giờ mở ngày 0, theo đồng hồ server, lệch máy ta vài giây)."""
+        if self.practice or self._state_fails < BLIND_CONFIG_AFTER:
+            return None
+        config = self._fetch_config(timeout=HEDGE_TIMEOUT)
+        if config is None:
+            return None
+        self.config = config
+        now = self.clock()
+        starts = config.starts_at or None
+        if starts is not None and now >= starts:
+            self.window = SelectionWindow(open=False, limit=self.selection_limit)
+            self.log("/state không trả lời; theo /config thì ngày 0 đã mở: không chọn xe")
+        else:
+            deadline = starts if starts is not None else now + (self.selection_limit or 30.0)
+            self.window = SelectionWindow(open=True, deadline=deadline, limit=self.selection_limit,
+                                          reserve=SELECTION_SEND_RESERVE)
+            self.log(f"CẢNH BÁO: /state không trả lời {self._state_fails} lần liền; chọn xe theo /config "
+                     f"(ngày 0 mở sau {deadline - now:.0f}s)")
+        self.log(f"setup: {config.width}x{config.height}, {config.n_agents} xe, "
+                 f"{config.n_days} ngày, {len(config.spots)} spot — {self.ref.label()}")
+        return config
+
+    def _fetch_config(self, timeout: Optional[float] = None) -> Optional[MatchConfig]:
+        fn = self.api.config if timeout is None else (lambda gid: self.api.config(gid, timeout=timeout))
+        resp = self._call("config", fn)
         payload = resp.payload
         if resp.status != 200 or not isinstance(payload, dict):
             if resp.status != 409:
@@ -323,18 +431,49 @@ class WebTransport(Transport):
             self.kinds = types
             return Ack(ok=True, raw=payload)
         reason = error_detail(resp.payload) or f"HTTP {resp.status}"
+        if (resp.status == 0 or resp.status >= 500) and self._kinds_on_server() == types:
+            # mất phản hồi nhưng /state cho thấy server đã ghi đúng vai trò của ta
+            self.log(f"gửi vai trò mất phản hồi (HTTP {resp.status}) nhưng /state cho thấy server đã nhận")
+            self.kinds = types
+            return Ack(ok=True, raw=None)
         self.log(f"gửi vai trò thất bại (HTTP {resp.status}): {reason}")
-        return Ack(ok=False, reason=reason, raw=payload)
+        return Ack(ok=False, reason=reason, raw=payload,
+                   unknown=resp.status == 0 or resp.status >= 500)
+
+    def _kinds_on_server(self) -> Optional[List[int]]:
+        """Vai trò server đang giữ cho đội (types_selected và loại từng xe trong /state), hoặc None."""
+        st = self._status()
+        team = st.team if st is not None and isinstance(st.team, dict) else {}
+        if not team.get("types_selected"):
+            return None
+        try:
+            agents = sorted(team.get("agents") or [], key=lambda a: int(a.get("agent_id", 0)))
+            return [rules.REFUEL if a.get("type") == "refuel" else rules.PATROL for a in agents] or None
+        except (TypeError, ValueError, AttributeError):
+            return None
 
     # ---- mỗi ngày ----
 
-    def wait_day_state(self, kinds: Optional[Sequence[int]] = None, fast: bool = False) -> DayState:
+    def wait_day_state(self, kinds: Optional[Sequence[int]] = None, fast: bool = False,
+                       early: Optional[Tuple[int, List[List[int]], float]] = None) -> DayState:
         """Chờ ngày mới. `fast` (có bài lập sẵn cho ngày tới): ngủ tới sát giờ mở, hỏi /state dày
-        hơn, và dựng trạng thái thẳng từ /state; thiếu dữ liệu thì lấy /day như thường."""
+        hơn, và dựng trạng thái thẳng từ /state; thiếu dữ liệu thì lấy /day như thường.
+
+        `early` = (ngày, bài lập sẵn, giờ mở dự kiến theo đồng hồ máy): quá giờ mở mà chưa thấy
+        ngày mới thì POST thẳng bài đó (_blind_submit), không chờ /state: lúc mở ngày /state chậm
+        3–5 s (30/11), hoặc không trả lời hẳn."""
         kinds = list(kinds) if kinds is not None else self.kinds
         failures = 0
         last_good = self.clock()
         while True:
+            if early is not None:
+                # sát giờ mở: ngủ đúng tới giờ POST rồi POST TRƯỚC khi hỏi /state; hỏi /state trước
+                # thì câu trả lời chậm của nó (3–5 s lúc mở ngày) quyết định giờ nộp
+                wait = early[2] + BLIND_AFTER - self.clock()
+                if (0 < wait <= FAST_WAKE + FAST_POLL + 0.5 and early[0] > self.last_day
+                        and early[0] not in self.blind_sent):
+                    self.sleep(wait)
+                self._blind_submit(*early)
             st = self._status()
             if st is None:
                 failures += 1
@@ -365,6 +504,39 @@ class WebTransport(Transport):
                     nap = min(MAX_NAP, left - FAST_WAKE) if left > FAST_WAKE + FAST_POLL else FAST_POLL
                 nap = max(FAST_POLL, nap)
             self.sleep(nap)
+
+    #: kênh có POST thẳng bài lập sẵn khi /state không trả lời (session truyền `early`)
+    supports_blind_submit = True
+
+    def _blind_submit(self, day: int, plan: List[List[int]], opens_at: float) -> None:
+        """POST thẳng bài lập sẵn của `day` ngay sau giờ mở dự kiến, không chờ /state. Server chỉ
+        nhận bài của đúng ngày đang mở, nên gửi sớm hay nhầm ngày chỉ bị từ chối rồi thử lại.
+        Không bao giờ gửi bài cho ngày đã chơi. Trạng thái thật khác dự đoán thì session vẫn lập
+        lại và gửi bài tốt hơn như thường."""
+        if self.practice or day <= self.last_day or day in self.blind_sent:
+            return
+        now = self.clock()
+        if now < opens_at + BLIND_AFTER or now < self._blind_next.get(day, 0.0):
+            return
+        tries = self._blind_tries.get(day, 0)
+        if tries >= BLIND_MAX_TRIES:
+            return
+        ends = opens_at + (self.config.seconds_of_day(day) if self.config is not None else 0.0)
+        if self.config is not None and now > ends:
+            return                      # ngày đó đã qua theo dự kiến: đừng gửi nhầm sang ngày sau
+        self._blind_tries[day] = tries + 1
+        retry = BLIND_RETRY_FAST if now < opens_at + BLIND_FAST_WINDOW else BLIND_RETRY
+        # hạn của lần gửi: hết ngày dự kiến, nhưng không chặn vòng chờ /state quá vài giây
+        deadline = time.monotonic() + max(0.5, min(ends - now, 2 * BLIND_RETRY + 1.0))
+        ack = self.send_actions(day, plan, deadline=deadline)
+        self._blind_next[day] = self.clock() + retry
+        if ack.ok:
+            self.blind_sent[day] = [list(seq) for seq in plan]
+            self.log(f"Ngày {day + 1}: đã POST thẳng bài lập sẵn, server nhận "
+                     f"({now - opens_at:.2f}s sau giờ mở dự kiến)")
+        elif tries == 0 or not ack.reason or "current day" not in str(ack.reason):
+            self.log(f"Ngày {day + 1}: POST thẳng bài lập sẵn chưa được ({ack.reason}); thử lại sau "
+                     f"{retry:.1f}s")
 
     def _practice_stuck(self, st: GameStatus) -> bool:
         """Practice chỉ sang ngày khi có bài: ngày chưa có bài nào được nhận thì gửi bài đứng yên."""
@@ -456,15 +628,57 @@ class WebTransport(Transport):
             self._own_tries[day] = self._own_tries.get(day, 0) + 1
             return post(gid, day, plan, deadline=deadline)
 
-        resp = self._post(endpoint, once, deadline, max_attempts=5)
+        attempts = 0
+        while True:
+            resp = self._call(endpoint, once, deadline=deadline)
+            if _accepted(resp):
+                break
+            attempts += 1
+            if not (resp.status == 0 or resp.status >= 500):
+                break
+            # mất phản hồi: hỏi /state xem bài đã tới chưa TRƯỚC khi gửi lại. 30/11 ca4f5676 ngày 5:
+            # bốn lần gửi lại, mỗi lần chờ hết 5 s, ăn tới +29 s của ngày 30 s (và mỗi lần gửi lại
+            # được nhận cũng đẩy mốc nộp cuối, tiêu chí 4, muộn thêm)
+            if not self.practice and self.confirm_submission(day):
+                self.log(f"Ngày {day + 1}: POST mất phản hồi nhưng /state cho thấy server đã nhận")
+                self.mark_landed(day, plan)
+                return Ack(ok=True, raw=None)
+            room = deadline is None or time.monotonic() + RETRY_SECONDS < deadline
+            if not (room and attempts < 5):
+                break
+            self.sleep(RETRY_SECONDS)
         payload = resp.payload if isinstance(resp.payload, dict) else None
         if _accepted(resp):
-            self.accepted_plans[day] = [list(seq) for seq in plan]
-            self._own_submits[day] = self._own_submits.get(day, 0) + 1
-            self._own_last_at[day] = self.clock()
+            self.mark_landed(day, plan)
             return Ack(ok=True, raw=payload)
         reason = error_detail(resp.payload) or f"HTTP {resp.status}"
-        return Ack(ok=False, reason=reason, raw=payload)
+        # mất phản hồi (timeout, 5xx): bài có thể đã tới server — 30/11 ca4f5676 ngày 5, bốn POST
+        # timeout mà server vẫn nhận một; coi là "chưa rõ", không phải bị từ chối
+        unknown = resp.status == 0 or resp.status >= 500
+        if unknown:
+            self.unknown_posts[day] = self.unknown_posts.get(day, 0) + 1
+        return Ack(ok=False, reason=reason, raw=payload, unknown=unknown)
+
+    def mark_landed(self, day: int, plan: List[List[int]]) -> None:
+        """Ghi nhận server đã nhận `plan` cho `day` (trả 2xx, hoặc xác nhận sau qua submit_count)."""
+        self.accepted_plans[day] = [list(seq) for seq in plan]
+        self._own_submits[day] = self._own_submits.get(day, 0) + 1
+        self._own_last_at[day] = self.clock()
+
+    def confirm_submission(self, day: int) -> Optional[bool]:
+        """POST mất phản hồi của `day` đã tới server chưa: so submit_count của /state (cùng ngày,
+        đang chơi) với số bài server đã xác nhận cho bot. None nếu không biết: ngày đã qua, /state
+        không trả lời, hoặc server không báo submit_count."""
+        if self.practice:
+            return None
+        st = self._status()
+        if st is None or st.status != IN_PROGRESS or st.day != day:
+            return None
+        team = st.team if isinstance(st.team, dict) else {}
+        count = team.get("submit_count")
+        if not isinstance(count, int) or isinstance(count, bool):
+            return None
+        return count > self._own_submits.get(day, 0)
 
     # ---- sau trận ----
 

@@ -106,11 +106,11 @@ class WebApi:
 
     # ---- đọc ----
 
-    def config(self, game_id: str) -> Response:
-        return self._game("GET", "/config", {"game_id": game_id})
+    def config(self, game_id: str, timeout: Optional[float] = None) -> Response:
+        return self._game("GET", "/config", {"game_id": game_id}, timeout=timeout)
 
-    def state(self, game_id: str) -> Response:
-        return self._game("GET", "/state", {"game_id": game_id})
+    def state(self, game_id: str, timeout: Optional[float] = None) -> Response:
+        return self._game("GET", "/state", {"game_id": game_id}, timeout=timeout)
 
     def day(self, game_id: str) -> Response:
         return self._game("GET", "/day", {"game_id": game_id})

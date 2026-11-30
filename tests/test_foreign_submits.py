@@ -52,9 +52,18 @@ class ForeignSubmitsTest(unittest.TestCase):
         self.assertEqual(self.warnings(), [])
 
     def test_a_post_whose_answer_was_lost_is_not_another_client(self):
-        # lần đầu mất phản hồi (server có thể đã nhận), lần thử lại được nhận: server ghi 2 bài
-        t = self.transport(ScriptedApi(actions=[Response(0, None), OK], state=[state(0, 2)]))
+        # lần đầu mất phản hồi nhưng server đã nhận: /state (submit_count 1) xác nhận, không gửi lại
+        api = ScriptedApi(actions=[Response(0, None), OK], state=[state(0, 1)])
+        t = self.transport(api)
         self.assertTrue(t.send_actions(0, self.plan).ok)
+        self.assertEqual(api.count("actions"), 1)
+        t._status()
+        self.assertEqual(t.foreign_submits, {})
+        # lần đầu mất phản hồi và chưa tới (submit_count 0): gửi lại, được nhận
+        api = ScriptedApi(actions=[Response(0, None), OK], state=[state(0, 0), state(0, 1)])
+        t = self.transport(api)
+        self.assertTrue(t.send_actions(0, self.plan).ok)
+        self.assertEqual(api.count("actions"), 2)
         t._status()
         self.assertEqual(t.foreign_submits, {})
 

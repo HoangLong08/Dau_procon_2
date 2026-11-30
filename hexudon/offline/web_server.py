@@ -379,6 +379,16 @@ class Faults:
     retry_after: float = 0.2          # header Retry-After kèm 429 (server thật không gửi)
     error_every: int = 0              # cứ N request thì một lần 503
     trickle_seconds: float = 0.0      # nhả body /state từng byte, cách nhau ngần này giây
+    # --- hỗn loạn như mock test 30/11/2026 (server quá tải) ---
+    latency: float = 0.0              # mọi request trả lời chậm ngần này giây
+    slow_every: int = 0               # cứ N request thì một lần xử lý xong (POST ĐƯỢC NHẬN) rồi mới
+    slow_seconds: float = 0.0         # trả lời sau ngần này giây: client timeout, mất phản hồi
+    slow_post_only: bool = True       # chỉ áp slow_every cho POST
+    slow_paths: Tuple[str, ...] = ()  # chỉ áp slow_every cho các đường dẫn này (rỗng = mọi)
+    #: sự cố: (mốc, giây sau mốc, độ dài). Mốc "window" = lúc cửa sổ chọn xe mở, "dayN" = lúc
+    #: ngày N (từ 0) mở. Trong sự cố mọi request treo rồi bị đóng, KHÔNG được xử lý
+    outages: Tuple[Tuple[str, float, float], ...] = ()
+    outage_paths: Tuple[str, ...] = ()  # sự cố chỉ ở các đường dẫn này (rỗng = mọi)
 
 
 class WebWorld:
@@ -397,6 +407,8 @@ class WebWorld:
         self.practices: Dict[Tuple[str, int], PracticeGame] = {}
         self.requests = 0
         self.hits: Dict[str, int] = {}
+        self.dropped = 0          # request bị bỏ trong sự cố (Faults.outages)
+        self.slowed = 0           # request trả lời chậm sau khi đã xử lý (Faults.slow_every)
 
     # ---- dựng thế giới ----
 
@@ -462,6 +474,31 @@ class WebWorld:
                 "is_practice": q.practice, "no_reset": False,
                 "teams": [{"id": team_id, "name": name} for team_id, name in self.teams]})
         return {"count": len(matches), "data": list(matches.values())}
+
+    def outage_left(self) -> float:
+        """Số giây còn lại của sự cố đang diễn ra (Faults.outages), 0 nếu không có. Mốc tính theo
+        câu contest đầu tiên."""
+        if not self.faults.outages:
+            return 0.0
+        with self.lock:
+            game = next(iter(self.contests.values()), None)
+            if game is None:
+                return 0.0
+            now = self.clock()
+            left = 0.0
+            for anchor, start, length in self.faults.outages:
+                if anchor == "window":
+                    base = game.window_opens
+                elif anchor.startswith("day") and anchor[3:].isdigit():
+                    d = int(anchor[3:])
+                    if d >= len(game.day_ends):
+                        continue
+                    base = game.day_ends[d] - game.config.seconds_of_day(d)
+                else:
+                    continue
+                if base + start <= now < base + start + length:
+                    left = max(left, base + start + length - now)
+            return left
 
     # ---- định tuyến ----
 
@@ -554,8 +591,8 @@ class _Handler(BaseHTTPRequestHandler):
                     time.sleep(trickle)
             else:
                 self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass            # client đã bỏ đi (timeout của nó): bình thường khi mô phỏng mất phản hồi
 
     def _gate(self, manager: bool) -> Optional[int]:
         """Các lỗi chung (Cloudflare, 429, 503, 401); trả id đội nếu được đi tiếp."""
@@ -564,9 +601,23 @@ class _Handler(BaseHTTPRequestHandler):
         if faults.reject_python_ua and self.headers.get("User-Agent", "").startswith("Python-urllib"):
             self._send(403, raw=b"error code: 1010")
             return None
+        path = urlparse(self.path).path.rstrip("/")
+        left = world.outage_left() if not faults.outage_paths or path in faults.outage_paths else 0.0
+        if left > 0:
+            # sự cố: treo rồi đóng kết nối, không xử lý (client thấy timeout hoặc mất kết nối)
+            with world.lock:
+                world.dropped += 1
+            time.sleep(min(left, 30.0))
+            self.close_connection = True
+            return None
+        if faults.latency > 0:
+            time.sleep(faults.latency)
         with world.lock:
             world.requests += 1
             n = world.requests
+        self._slow = (faults.slow_every and n % faults.slow_every == 0
+                      and (self.command == "POST" or not faults.slow_post_only)
+                      and (not faults.slow_paths or path in faults.slow_paths))
         if faults.rate_limit_every and n % faults.rate_limit_every == 0:
             self._send(429, {"detail": "Too Many Requests"},
                        headers={"Retry-After": str(faults.retry_after)})
@@ -593,7 +644,15 @@ class _Handler(BaseHTTPRequestHandler):
             return
         code, payload = self.world.handle_get(path, query, team_id)
         trickle = self.world.faults.trickle_seconds if path == "/api/game/state" else 0.0
+        self._maybe_slow()
         self._send(code, payload, trickle=trickle)
+
+    def _maybe_slow(self) -> None:
+        """Faults.slow_every: request đã được xử lý, chỉ phần trả lời bị chậm (mất phản hồi)."""
+        if getattr(self, "_slow", False):
+            with self.world.lock:
+                self.world.slowed += 1
+            time.sleep(self.world.faults.slow_seconds)
 
     def do_POST(self):
         path = urlparse(self.path).path.rstrip("/")
@@ -607,6 +666,7 @@ class _Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             body = None
         code, payload = self.world.handle_post(path, body, team_id)
+        self._maybe_slow()
         self._send(code, payload)
 
 

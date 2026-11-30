@@ -357,9 +357,15 @@ def cmd_serve_web(args) -> int:
         config.day_seconds = [args.day_seconds] * config.n_days
         config.__post_init__()
     faults_on = {f.strip() for f in (args.faults or "").split(",") if f.strip()}
+    outages = []
+    for spec in args.chaos_outage or []:
+        anchor, start, length = spec.split(":")
+        outages.append((anchor, float(start), float(length)))
     faults = Faults(rate_limit_every=7 if "429" in faults_on else 0,
                     error_every=11 if "5xx" in faults_on else 0,
-                    trickle_seconds=0.02 if "trickle" in faults_on else 0.0)
+                    trickle_seconds=0.02 if "trickle" in faults_on else 0.0,
+                    latency=args.chaos_latency, slow_every=args.chaos_slow_every,
+                    slow_seconds=args.chaos_slow_seconds, outages=tuple(outages))
     world = WebWorld([(77, "DAU 1"), (78, "DAU 2")], faults=faults)
     for i in range(args.questions):
         world.add_question(f"Q{i + 1:02d}", config, 1, "Local Contest",
@@ -490,7 +496,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="ngân sách chọn vai trò; mặc định auto = theo cửa sổ chọn xe của server")
         p.add_argument("--net-margin", type=float, default=2.0, help="lề thời gian chừa cho mạng")
         p.add_argument("--poll-seconds", type=float, default=0.5, help="nhịp hỏi /state")
-        p.add_argument("--give-up-seconds", type=float, default=120.0,
+        # 30/11/2026 (087d9b9a): server im lặng khoảng 110 s rồi trả lời lại; thoát sau 120 s là bỏ
+        # cả phần trận còn lại, nên chờ lâu hơn hẳn một trận (10 ngày × 45 s)
+        p.add_argument("--give-up-seconds", type=float, default=900.0,
                        help="mất liên lạc quá lâu thì thoát thay vì quay vô hạn")
         p.add_argument("--seed", type=int, default=0)
         p.add_argument("--out-dir", default="replays", help="thư mục ghi replay và tổng kết")
@@ -596,6 +604,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--faults", default="", help="--web: bật lỗi, ví dụ 429,5xx,401,trickle")
     p.add_argument("--revoke-after", type=float, default=60.0,
                    help="--web --faults 401: thu hồi token sau ngần này giây")
+    # hỗn loạn như mock test 30/11/2026 (server quá tải)
+    p.add_argument("--chaos-latency", type=float, default=0.0, help="--web: mọi request chậm ngần này giây")
+    p.add_argument("--chaos-slow-every", type=int, default=0,
+                   help="--web: cứ N POST thì một POST được nhận nhưng trả lời sau --chaos-slow-seconds")
+    p.add_argument("--chaos-slow-seconds", type=float, default=8.0)
+    p.add_argument("--chaos-outage", action="append", default=[],
+                   help="--web: sự cố MỐC:GIÂY:ĐỘ_DÀI, mốc 'window' hoặc 'dayN' (từ 0); request trong "
+                        "sự cố treo rồi bị đóng; ví dụ window:0:105 hoặc day4:0:40 (lặp được)")
     common(p)
     p.set_defaults(func=cmd_serve)
 

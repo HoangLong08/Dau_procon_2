@@ -273,3 +273,5 @@ class Ack:
     ok: bool
     reason: Optional[str] = None
     raw: Optional[dict] = None
+    #: không biết server đã nhận chưa (mất phản hồi: timeout, 5xx); bài có thể đã tới (30/11/2026)
+    unknown: bool = False
