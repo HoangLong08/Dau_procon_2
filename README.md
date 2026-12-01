@@ -459,6 +459,37 @@ trước. Vì vậy:
   với số lần chính nó POST. Nếu server ghi nhiều hơn, bot in `CẢNH BÁO: server ghi N bài …`
   và ghi `foreign_submits` vào file tổng kết.
 
+**Server quá tải và trận khoảng 30 đội (01/12/2026, sau mock test 30/11).**
+
+Ở mock test, `/state` timeout suốt 105 s của cửa sổ chọn xe (lỡ chọn xe: D51 Q130), một trận mất
+trọn một ngày, và POST timeout mà server vẫn nhận. Từ commit `7fb6629`:
+
+- `/state` lỗi 2 lần liền thì hỏi chồng: mỗi 1,5 s thêm một yêu cầu, mỗi yêu cầu chờ tới 15 s.
+- `/state` chết lúc chờ cửa sổ chọn xe: hỏi thẳng `/config`, chọn xe theo `startsAt`.
+- Có bài lập sẵn thì POST thẳng 0,2 s sau giờ mở dự kiến, không chờ `/state` (lúc mở ngày
+  `/state` có khi chậm 3–5 s). Gửi sớm chỉ bị từ chối rồi thử lại; bị từ chối vì luật (`E_…`) thì
+  thôi.
+- POST mất phản hồi là "chưa rõ": hỏi `submit_count` trước khi gửi lại; không xác nhận được thì
+  coi là đã nhận, sáng hôm sau so vị trí, xăng thật và ghi lại bộ nhớ ngày nếu sai.
+- `--give-up-seconds` mặc định 900. Log của bot ghi ra `replays/<trận>.log`, dòng đầu file
+  `.jsonl` ghi commit và các núm khác mặc định.
+
+Luật: lưu lượng một ô = tổng bước dừng của mọi đội trong 2 ngày ÷ `players`. Server VN hiện chia
+cho số đội đăng ký (59–61) nên chưa bao giờ tắc; nếu chung kết chia cho khoảng 30 thì có tắc. Khi
+có tắc, bài lập sẵn dùng sát từng bước nên hay vượt số bước của ngày. Từ commit `2f93fd3`,
+`dca9cfa`:
+
+- `simulator.fit_plan` vá bài lập sẵn trên đường thật (xe vượt bước hay hết xăng thì chờ nốt),
+  gửi ngay; planner chỉ gửi bài hơn nó. Lệch chỉ do đường không tính vào `MISS_LIMIT`.
+- Ngày lệch chỉ do đường: hôm nay được `ROAD_SPLIT` 0,85 ngân sách (thay vì 0,55). Bài lập sẵn
+  lập vội mà khớp thì gửi ngay rồi tối ưu tiếp. Không bao giờ POST lại đúng bài server đang giữ.
+- Server giả có 28 đội ma, mẫu số 30, 3 bản đồ × 2 seed: so với tắt lập trước, L, D bằng nhau,
+  Q +68, thời gian phản hồi trung bình 103 s so với 134 s.
+
+Tập dượt trên máy: `python -m hexudon serve --web --ghosts chain_greedy:7,ne_tac:6,hub:4,nearest:4,escort:3,bo_cuoc:1,chan_muc_tieu:1,bam_duoi:1,sample:1 --players 30`
+(đội ma), thêm `--chaos-outage window:0:105 --chaos-slow-every 3` để tái hiện server quá tải.
+Bot đối thủ mới trong `offline/opponents.py`: `chan_muc_tieu`, `bam_duoi`, `bo_cuoc`, `ne_tac`.
+
 Mọi cuộc gọi mạng đều bị chặn cứng bởi hạn của ngày. `timeout` của socket chỉ áp
 cho *mỗi lần đọc*, không phải cả cuộc gọi: một server nhả dữ liệu nhỏ giọt từng kéo
 dài một request tới **58 giây** dù `--timeout 2`. Quá hạn thì bot bỏ cuộc gọi và
