@@ -10,7 +10,7 @@ from ..model import DayState, MatchConfig
 from ..planner.decoder import Decoded
 from ..planner.solution import Weights
 from ..planner.strategy import DEFAULT_ROLE_SECONDS, MatchStrategist
-from ..simulator import idle_plan, run_day, wait_plan
+from ..simulator import fit_plan, idle_plan, run_day, wait_plan
 from .transport import MatchEnded, SelectionWindow, Transport
 
 #: --rust-seconds mặc định của các lệnh thi đấu (play, sandbox, web, web-bench): mỗi ngày tối đa
@@ -192,7 +192,11 @@ class MatchSession:
                     # một phần ngân sách, phần còn lại lập trước ngày mai từ trạng thái THẬT. Lệch
                     # MISS_LIMIT ngày liền thì dự đoán không theo kịp server: tắt cho cả trận. Bài bị
                     # client khác đè, hay POST mất phản hồi, không nói gì về dự đoán nên không tính
-                    if not foreign and not unsure:
+                    # chỉ lệch vị trí/xăng xe mới cho thấy dự đoán hỏng; đường đông/tắc khác dự báo
+                    # thì vốn không đoán chắc được (trận nhiều đội), bài lập sẵn được vá (fit_plan)
+                    # và lập trước vẫn có ích cho các ngày sau (01/12/2026: sảnh 30 đội tắt lập
+                    # trước từ ngày 3, thời gian phản hồi 72 s so với khoảng 2 s)
+                    if agents_off and not foreign and not unsure:
                         self._misses += 1
                     if self._misses >= MISS_LIMIT:
                         self.pipeline_off = True
@@ -416,6 +420,10 @@ class MatchSession:
                                     "others": [agents_payload(team) for team in state.others]})
 
         def submit(plan: List[List[int]]) -> bool:
+            if blind is not None and accepted["plan"] is blind and [list(s) for s in plan] == blind:
+                # đúng bài đã POST thẳng lúc mở ngày và server đã nhận: không gửi lại (tiêu chí 4);
+                # plan_day vẫn lấy nó làm mốc, chỉ gửi bài hơn nó
+                return True
             if hard_deadline is not None and time.monotonic() >= hard_deadline:
                 # gửi muộn có thể rơi vào ngày sau và ghi đè bài tốt của ngày đó
                 self.log(f"{self.day_label(state.day)}: quá hạn, không gửi nữa")
@@ -449,7 +457,6 @@ class MatchSession:
             if self._usable(preplanned, state):
                 # đúng như dự đoán: bài lập sẵn chính là bài lập lúc này với cùng ngân sách
                 self.strategist.observe(state, steps)
-                blind = getattr(self.transport, "blind_sent", {}).get(state.day)
                 if blind is not None and blind == [list(seq) for seq in ready.plan]:
                     # đã POST thẳng lúc mở ngày (không chờ /state) và server nhận: gửi lại chỉ làm
                     # muộn mốc nộp cuối (tiêu chí 4)
@@ -466,7 +473,13 @@ class MatchSession:
                              f"{applied.result.servings} phần, gửi sau {time.monotonic() - started:.2f}s")
                     return applied
             else:
-                prior_plan = ready.plan
+                # đường khác dự báo: vá bài lập sẵn trên đường thật (cắt xe vượt bước/hết xăng) để có
+                # ngay một bài hợp lệ gần như cũ; plan_day gửi nó trước, rồi chỉ gửi bài hơn nó
+                prior_plan = fit_plan(self.config, steps, state.agents, ready.plan,
+                                      [s.stocks for s in self.config.spots], dict(state.road_status)) \
+                    or ready.plan
+                if prior_plan is not ready.plan:
+                    self.log(f"{self.day_label(state.day)}: vá bài lập sẵn theo đường thật, gửi ngay")
         try:
             # bộ nhớ trận ghi SAU khi biết server đã nhận bài nào (_remember), không ghi ở đây
             decoded = self.strategist.plan_day(

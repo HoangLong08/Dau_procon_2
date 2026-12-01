@@ -347,7 +347,7 @@ def cmd_serve_web(args) -> int:
     import os
     import threading
 
-    from .offline.web_server import Faults, WebWorld, serve_web
+    from .offline.web_server import Faults, WebWorld, parse_ghosts, serve_web
 
     config = _load_config(args.map) if args.map else None
     if config is None:
@@ -371,7 +371,8 @@ def cmd_serve_web(args) -> int:
         world.add_question(f"Q{i + 1:02d}", config, 1, "Local Contest",
                            selection_seconds=args.selection_seconds,
                            pre_window=args.pre_window + i * args.stagger,
-                           auto_reset=args.auto_reset or None)
+                           auto_reset=args.auto_reset or None,
+                           ghosts=parse_ghosts(args.ghosts), players=args.players or None)
     for i in range(2):
         world.add_question(f"Q{i + 1:02d}", config, 2, "Local Practice", practice=True,
                            selection_seconds=args.selection_seconds)
@@ -609,6 +610,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--chaos-slow-every", type=int, default=0,
                    help="--web: cứ N POST thì một POST được nhận nhưng trả lời sau --chaos-slow-seconds")
     p.add_argument("--chaos-slow-seconds", type=float, default=8.0)
+    p.add_argument("--ghosts", default="",
+                   help="--web: đội ma chạy trong server để có giao thông, TÊN:SỐ cách nhau dấu phẩy; "
+                        "ví dụ chain_greedy:10,ne_tac:6,hub:5,nearest:5,bo_cuoc:1,chan_muc_tieu:1 "
+                        "(28 đội ma + 2 đội thật = 30)")
+    p.add_argument("--players", type=int, default=0,
+                   help="--web: mẫu số chia lưu lượng (mặc định = số đội, kể cả đội ma; server VN dùng 59)")
     p.add_argument("--chaos-outage", action="append", default=[],
                    help="--web: sự cố MỐC:GIÂY:ĐỘ_DÀI, mốc 'window' hoặc 'dayN' (từ 0); request trong "
                         "sự cố treo rồi bị đóng; ví dụ window:0:105 hoặc day4:0:40 (lặp được)")

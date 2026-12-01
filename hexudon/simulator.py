@@ -261,6 +261,29 @@ def wait_plan(n_agents: int, steps: int) -> List[List[int]]:
     return [[-steps] for _ in range(n_agents)]
 
 
+def fit_plan(config: MatchConfig, steps: int, agents: Sequence[AgentState], plan: Sequence[Sequence[int]],
+             stocks: Sequence[int], road_status: Optional[Dict[int, int]] = None,
+             max_rounds: int = 200) -> Optional[List[List[int]]]:
+    """Vá một bài cho vừa trạng thái thật, khi đường đông/tắc khác lúc lập (bài lập sẵn, 01/12/2026).
+
+    Lặp mô phỏng; gặp lỗi bước hoặc xăng ở (xe i, lệnh k, bước t) thì giữ k lệnh đầu của xe i và
+    cho xe chờ từ bước t tới hết ngày; xe hết lệnh sớm (đường nhanh hơn) thì chờ nốt. Xe khác giữ
+    nguyên, nên phần lớn bài vẫn còn. Trả None nếu không vá được (lỗi khác: ao, ra ngoài bản đồ)."""
+    work = [list(seq) for seq in plan]
+    fixable = (rules.E_STEP_OVERFLOW, rules.E_NO_FUEL)
+    for _ in range(max_rounds):
+        res = run_day(config, steps, agents, work, stocks, road_status)
+        if res.ok:
+            return compact_plan(work)
+        err = res.error
+        if err is None or err.code not in fixable or not 0 <= err.agent < len(work) or err.step < 0:
+            return None
+        k = max(0, min(err.token_index, len(work[err.agent])))
+        left = steps - err.step
+        work[err.agent] = work[err.agent][:k] + ([-left] if left > 0 else [])
+    return None
+
+
 def compact_plan(plan: Sequence[Sequence[int]]) -> List[List[int]]:
     """Gộp các lệnh chờ liền nhau: [-3, -5] thành [-8]. Kết quả mô phỏng không đổi.
 

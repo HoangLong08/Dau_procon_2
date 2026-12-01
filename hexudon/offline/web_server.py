@@ -239,25 +239,107 @@ class Board:
                 "detail": {str(t.team_id): t.detail() for t in ranked}}
 
 
+#: id của đội ma đầu tiên (đội ma k có id GHOST_ID0 + k)
+GHOST_ID0 = 1001
+
+
+def parse_ghosts(spec: str) -> List[str]:
+    """"chain_greedy:10,ne_tac:5,hub" -> danh sách tên bot (mỗi đội ma một tên)."""
+    out: List[str] = []
+    for part in (spec or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        name, _, count = part.partition(":")
+        out += [name.strip()] * (int(count) if count.strip() else 1)
+    return out
+
+
 class ContestGame:
-    """Một câu contest: mọi đội chung bàn, dòng thời gian theo đồng hồ."""
+    """Một câu contest: mọi đội chung bàn, dòng thời gian theo đồng hồ.
+
+    Đội ma (`ghosts`, 01/12/2026): bot đối thủ chạy ngay trong server, mỗi ngày lập bài từ trạng
+    thái đầu ngày như một đội thật, để có giao thông thật (trận khoảng 30 đội) mà không cần 30
+    tiến trình. Bot lập kế hoạch trong một luồng nền lúc ngày mở; bot nhắm "đội mục tiêu"
+    (chan_muc_tieu, bam_duoi) thấy đội thật đầu tiên ở others[0]. `players` ghi đè mẫu số chia
+    lưu lượng (mặc định = số đội, kể cả đội ma)."""
 
     def __init__(self, config: MatchConfig, teams: Sequence[Tuple[int, str]],
                  selection_seconds: float, pre_window: float = 0.0,
-                 auto_reset: Optional[float] = None, clock: Callable[[], float] = time.time):
+                 auto_reset: Optional[float] = None, clock: Callable[[], float] = time.time,
+                 ghosts: Sequence[str] = (), players: Optional[int] = None):
         self.template = config
-        self.team_list = list(teams)
+        self.real_teams = list(teams)
+        self.ghost_names = list(ghosts)
+        self.team_list = self.real_teams + [(GHOST_ID0 + k, f"ma-{name}-{k}")
+                                            for k, name in enumerate(self.ghost_names)]
+        self.players = players
         self.selection_seconds = selection_seconds
         self.pre_window = pre_window
         self.auto_reset = auto_reset
         self.clock = clock
         self.restart()
 
+    def _make_ghosts(self) -> None:
+        self.ghosts: Dict[int, object] = {}
+        self._ghost_job: Optional[Tuple[int, threading.Thread, Dict[int, List[List[int]]]]] = None
+        if not self.ghost_names:
+            return
+        from . import opponents  # noqa: F401  (đăng ký bot đối thủ vào BOT_TYPES)
+        from .bots import BOT_TYPES
+        for k, name in enumerate(self.ghost_names):
+            tid = GHOST_ID0 + k
+            bot = BOT_TYPES[name](self.config, seed=k + 1)
+            self.ghosts[tid] = bot
+            kinds = list(bot.select_roles())
+            if len(kinds) == self.config.n_agents:
+                self.board.set_kinds(tid, kinds)
+
+    def _start_ghosts(self) -> None:
+        """Ngày vừa mở: lập bài cho mọi đội ma trong một luồng nền (không giữ khoá của server)."""
+        board = self.board
+        if not self.ghosts or board.finished or board.day < 0:
+            return
+        from ..model import DayState
+        day = board.day
+        road = dict(board.road)
+        snapshot = {tid: [AgentState(a.kind, a.pos, a.fuel) for a in t.agents]
+                    for tid, t in board.teams.items()}
+        order = [tid for tid, _ in self.team_list]
+        steps = self.config.steps_of_day(day)
+        plans: Dict[int, List[List[int]]] = {}
+
+        def work() -> None:
+            for tid, bot in self.ghosts.items():
+                others = [[AgentState(a.kind, a.pos, -1) for a in snapshot[o]] for o in order if o != tid]
+                state = DayState(day=day, agents=[AgentState(a.kind, a.pos, a.fuel) for a in snapshot[tid]],
+                                 road_status=dict(road), others=others, ends_at=None, steps=steps)
+                try:
+                    plan = bot.plan(state)
+                except Exception:
+                    continue
+                if plan is not None:
+                    plans[tid] = plan
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        self._ghost_job = (day, thread, plans)
+
+    def _finish_ghosts(self) -> None:
+        """Trước khi chấm ngày: chờ luồng của đội ma rồi nhận bài hợp lệ của chúng."""
+        job, self._ghost_job = self._ghost_job, None
+        if job is None or job[0] != self.board.day:
+            return
+        day, thread, plans = job
+        thread.join(timeout=max(5.0, self.config.seconds_of_day(day)))
+        for tid, plan in list(plans.items()):
+            self.board.accept_plan(tid, day, plan)
+
     def restart(self) -> None:
         now = self.clock()
         self.created = now
         self.config = copy.deepcopy(self.template)
-        self.config.players = max(1, len(self.team_list))
+        self.config.players = self.players or max(1, len(self.team_list))
         self.window_opens = now + self.pre_window
         self.starts_at = self.window_opens + self.selection_seconds
         self.config.starts_at = self.starts_at
@@ -267,6 +349,7 @@ class ContestGame:
             end += self.config.seconds_of_day(d)
             self.day_ends.append(end)
         self.board = Board(self.config, self.team_list)
+        self._make_ghosts()
 
     def sync(self) -> None:
         now = self.clock()
@@ -275,8 +358,11 @@ class ContestGame:
         board = self.board
         if board.day < 0 and now >= self.starts_at:
             board.open_first_day()
+            self._start_ghosts()
         while not board.finished and board.day >= 0 and now >= self.day_ends[board.day]:
+            self._finish_ghosts()
             board.resolve_day()
+            self._start_ghosts()
 
     def owner_of(self, team_id: int) -> int:
         return team_id
@@ -424,14 +510,18 @@ class WebWorld:
 
     def add_question(self, name: str, config: MatchConfig, match_id: int, match_name: str,
                      practice: bool = False, selection_seconds: float = 30.0,
-                     pre_window: float = 0.0, auto_reset: Optional[float] = None) -> str:
+                     pre_window: float = 0.0, auto_reset: Optional[float] = None,
+                     ghosts: Sequence[str] = (), players: Optional[int] = None) -> str:
+        """`ghosts`: tên bot đối thủ chạy ngay trong server (ContestGame); `players`: mẫu số chia
+        lưu lượng, mặc định = số đội của câu (kể cả đội ma)."""
         qid = str(uuid.uuid4())
         with self.lock:
             self.questions[qid] = Question(qid, name, match_id, match_name, practice, config,
                                            selection_seconds, auto_reset)
             if not practice:
                 self.contests[qid] = ContestGame(config, self.teams, selection_seconds,
-                                                 pre_window, auto_reset, clock=self.clock)
+                                                 pre_window, auto_reset, clock=self.clock,
+                                                 ghosts=ghosts, players=players)
         return qid
 
     def practice_game(self, qid: str, team_id: int) -> PracticeGame:

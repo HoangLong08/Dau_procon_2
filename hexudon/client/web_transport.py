@@ -534,6 +534,11 @@ class WebTransport(Transport):
             self.blind_sent[day] = [list(seq) for seq in plan]
             self.log(f"Ngày {day + 1}: đã POST thẳng bài lập sẵn, server nhận "
                      f"({now - opens_at:.2f}s sau giờ mở dự kiến)")
+        elif str(ack.reason or "").upper().startswith("E_"):
+            # ngày đã mở nhưng bài sai luật trên trạng thái thật (đường tắc hơn dự báo): gửi lại y
+            # nguyên vô ích; session vá bài (fit_plan) khi có /state
+            self._blind_tries[day] = BLIND_MAX_TRIES
+            self.log(f"Ngày {day + 1}: bài lập sẵn POST thẳng bị từ chối ({ack.reason}); chờ vá theo đường thật")
         elif tries == 0 or not ack.reason or "current day" not in str(ack.reason):
             self.log(f"Ngày {day + 1}: POST thẳng bài lập sẵn chưa được ({ack.reason}); thử lại sau "
                      f"{retry:.1f}s")
