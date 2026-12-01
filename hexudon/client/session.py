@@ -38,6 +38,10 @@ PIPELINE_MIN_SECONDS = 2.0
 ROLE_SHARE = 0.6
 #: lập kế hoạch trước: bài lập sẵn không dùng được ngần này ngày liền thì tắt cho cả trận
 MISS_LIMIT = 2
+#: ngày bài lập sẵn lệch CHỈ do đường (có tắc, trận nhiều đội): phần ngân sách cho chính ngày đó
+ROAD_SPLIT = 0.85
+#: bài lập sẵn được lập với ít hơn ngần này phần ngân sách một ngày thì khi khớp vẫn tối ưu tiếp
+SHORT_PREPLAN_SHARE = 0.3
 
 
 class ReplayWriter:
@@ -87,6 +91,9 @@ class MatchSession:
         #: ngày không có bài lập sẵn (ngày 1, hoặc trạng thái lệch dự đoán): phần ngân sách cho
         #: chính ngày đó, phần còn lại để lập trước ngày sau
         self.pipeline_split = PIPELINE_SPLIT
+        self.road_split = ROAD_SPLIT
+        #: bài lập sẵn cho ngày tới được lập với ít giờ (SHORT_PREPLAN_SHARE)
+        self._short_preplan = False
         #: còn ít hơn ngần này giây tới hạn của ngày thì không lập trước nữa
         self.pipeline_min_seconds = PIPELINE_MIN_SECONDS
         self.role_share = ROLE_SHARE
@@ -203,10 +210,25 @@ class MatchSession:
                         self.log(f"{self.day_label(state.day)}: lệch {self._misses} ngày liền; tắt lập kế "
                                  f"hoạch trước cho phần còn lại của trận")
             pipe = self._pipeline_ready(state, preplanned=matched)
+            road_only = (use is not None and not matched
+                         and self._same_state(use[0], state, roads=False))
             try:
-                # ngày không có bài lập sẵn dùng được: chừa phần cuối ngân sách để lập trước ngày sau
-                scale = self.pipeline_split if pipe and not matched else 1.0
-                self.play_day(state, preplanned=use, budget_scale=scale)
+                # ngày không có bài lập sẵn dùng được: chừa phần cuối ngân sách để lập trước ngày sau.
+                # Lệch chỉ do đường (trận nhiều đội có tắc): ngày mai gần như chắc lại lệch, bài lập
+                # sẵn chỉ còn dùng để gửi ngay (vá), nên hôm nay được phần lớn ngân sách (01/12: với
+                # 55%, Q các ngày dài tụt 15–40 phần so với khi tắt lập trước)
+                scale = 1.0
+                if pipe and not matched:
+                    scale = self.road_split if road_only else self.pipeline_split
+                # bài lập sẵn khớp nhưng lập với ít giờ (hôm trước chỉ chừa phần nhỏ): gửi ngay rồi
+                # vẫn tối ưu tiếp với một phần ngân sách, chỉ gửi lại khi hơn; phần còn lại đủ để
+                # lập trước ngày mai cho tử tế (không kéo dài chuỗi "lập vội")
+                improve = matched and self._short_preplan
+                if improve:
+                    scale = self.pipeline_split if pipe else 1.0
+                consumed = 0.0 if matched and not improve else scale
+                self._short_preplan = pipe and (1.0 - consumed) < SHORT_PREPLAN_SHARE
+                self.play_day(state, preplanned=use, budget_scale=scale, improve=improve)
             except Exception as exc:
                 # mất một ngày còn hơn mất cả trận: ngày sau vẫn phải được chơi
                 self.log(f"{self.day_label(state.day)}: lỗi không lường trước {exc!r}; bỏ qua ngày này")
@@ -388,7 +410,8 @@ class MatchSession:
             self.day_offset = -1
             self.log(f"server có vẻ đánh số ngày từ 1: chuyển sang dùng daySteps[{alt}]")
 
-    def play_day(self, state: DayState, preplanned=None, budget_scale: float = 1.0) -> Optional[Decoded]:
+    def play_day(self, state: DayState, preplanned=None, budget_scale: float = 1.0,
+                 improve: bool = False) -> Optional[Decoded]:
         """Chơi một ngày. `preplanned` = (trạng thái dự đoán, bài) lập sẵn từ hôm trước: trạng
         thái thật đúng như dự đoán thì gửi ngay bài đó và xong ngày; lệch thì gửi ngay nếu nó vẫn
         hợp lệ, rồi lập kế hoạch như thường và chỉ gửi lại khi hơn nó. `budget_scale` thu ngân
@@ -420,9 +443,9 @@ class MatchSession:
                                     "others": [agents_payload(team) for team in state.others]})
 
         def submit(plan: List[List[int]]) -> bool:
-            if blind is not None and accepted["plan"] is blind and [list(s) for s in plan] == blind:
-                # đúng bài đã POST thẳng lúc mở ngày và server đã nhận: không gửi lại (tiêu chí 4);
-                # plan_day vẫn lấy nó làm mốc, chỉ gửi bài hơn nó
+            if accepted["plan"] is not None and [list(s) for s in plan] == [list(s) for s in accepted["plan"]]:
+                # đúng bài server đang giữ (POST thẳng lúc mở ngày, hay bài lập sẵn đã gửi): không gửi
+                # lại, vì chỉ làm muộn mốc nộp cuối (tiêu chí 4); plan_day vẫn lấy nó làm mốc
                 return True
             if hard_deadline is not None and time.monotonic() >= hard_deadline:
                 # gửi muộn có thể rơi vào ngày sau và ghi đè bài tốt của ngày đó
@@ -452,26 +475,33 @@ class MatchSession:
         resubmit = getattr(self.transport, "supports_resubmit", True)
         decoded = None
         prior_plan = None
+        observed = False
         if preplanned is not None and resubmit:
             pred, ready = preplanned
             if self._usable(preplanned, state):
                 # đúng như dự đoán: bài lập sẵn chính là bài lập lúc này với cùng ngân sách
                 self.strategist.observe(state, steps)
+                observed = True
                 if blind is not None and blind == [list(seq) for seq in ready.plan]:
                     # đã POST thẳng lúc mở ngày (không chờ /state) và server nhận: gửi lại chỉ làm
                     # muộn mốc nộp cuối (tiêu chí 4)
                     accepted["plan"] = ready.plan
-                    applied = self._remember(state, accepted["plan"], ready) or ready
-                    self._emit_day_result(state, accepted["plan"])
+                    sent_ok = True
                     self.log(f"{self.day_label(state.day)}: bài lập sẵn đã POST thẳng lúc mở ngày và đúng "
                              f"trạng thái thật; không gửi lại")
-                    return applied
-                if submit(ready.plan):
+                else:
+                    sent_ok = submit(ready.plan)
+                    if sent_ok:
+                        self.log(f"{self.day_label(state.day)}: bài lập sẵn, {len(ready.result.brands)} loại, "
+                                 f"{ready.result.servings} phần, gửi sau {time.monotonic() - started:.2f}s")
+                if sent_ok and not improve:
                     applied = self._remember(state, accepted["plan"], ready) or ready
                     self._emit_day_result(state, accepted["plan"])
-                    self.log(f"{self.day_label(state.day)}: bài lập sẵn, {len(applied.result.brands)} loại, "
-                             f"{applied.result.servings} phần, gửi sau {time.monotonic() - started:.2f}s")
                     return applied
+                if sent_ok:
+                    # bài lập sẵn được lập với ít giờ: tối ưu tiếp, chỉ gửi lại khi hơn nó
+                    self.log(f"{self.day_label(state.day)}: bài lập sẵn lập vội; tối ưu tiếp {budget:.1f}s")
+                    prior_plan = ready.plan
             else:
                 # đường khác dự báo: vá bài lập sẵn trên đường thật (cắt xe vượt bước/hết xăng) để có
                 # ngay một bài hợp lệ gần như cũ; plan_day gửi nó trước, rồi chỉ gửi bài hơn nó
@@ -485,6 +515,7 @@ class MatchSession:
             decoded = self.strategist.plan_day(
                 state, deadline=deadline, submit=submit if resubmit else None,
                 steps_override=steps, record=False, prior_plan=prior_plan,
+                observe=not observed,       # observe() đã chạy cho bài lập sẵn thì không chạy lại
             )
             if not resubmit:
                 # kênh chỉ nhận một dòng trả lời cho mỗi ngày: gửi đúng bài tốt nhất
